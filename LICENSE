@@ -1,0 +1,9 @@
+weather-kd-teachers
+Copyright (c) 2026 The weather-kd authors
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License as published by the Free Software Foundation, version 3.
+It depends on Ultralytics YOLO, which is licensed under AGPL-3.0.
+
+This program is distributed WITHOUT ANY WARRANTY. Replace this notice with the full text of
+https://www.gnu.org/licenses/agpl-3.0.txt before publishing the repository.

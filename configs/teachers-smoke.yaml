@@ -1,0 +1,17 @@
+# Offline smoke test on the weather-kd-data fixture (CPU, a few minutes). Random-init YOLO26n: no download.
+extends: teachers-v4.yaml
+smoke: true
+data:
+  repo_id: null
+  revision: local
+  local_dir: fixture/processed_mirror
+output:
+  path: work/teachers-smoke
+  repo_id: null
+teachers:
+  arch: yolo26n.yaml                      # smoke only (random init); the protocol arch is yolo26l.pt
+  pretrained_weights_sha256: null
+  input_size: 160
+  common: {batch: 8, workers: 0, device: cpu, amp: false, patience: 0, close_mosaic: 0, verbose: false}
+  train: {epochs: 1, lr0: 0.01, lrf: 0.01, warmup_epochs: 0, mosaic: 1.0, mixup: 0.0, fliplr: 0.5}
+predict: {device: cpu, half: false, batch_size: 8, conf_min: 0.001}

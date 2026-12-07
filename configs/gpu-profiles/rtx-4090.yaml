@@ -1,0 +1,18 @@
+# GPU profile rtx-4090 for weather-kd-teachers: ONLY operational tunables (batch, workers, precision, disk estimator).
+# Applied with `--profile rtx-4090` (= `--overlay configs/gpu-profiles/rtx-4090.yaml`).
+# The values are the starting values of the module config; they are NOT benchmarked on an RTX 4090.  After the
+# first real run, record measured throughput / peak memory in `notes` and adjust here (never in the main config).
+profile: rtx-4090
+notes: "not benchmarked yet"
+teachers:
+  common:
+    batch: 16              # the SAME for all four teachers (recipe consistency is checked)
+    workers: 8
+    device: 0
+    amp: true
+predict:
+  half: true
+  batch_size: 32
+disk:
+  input_multiplier: 0.0
+  reserve_gb: 0            # set after measuring checkpoints + caches of the first real run
