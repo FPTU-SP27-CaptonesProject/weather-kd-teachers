@@ -49,6 +49,9 @@ def train(ctx: TeacherContext, diag: Path, resume: bool) -> dict:
         "path": str((ctx.work / "yolo").resolve()), "train": train_lists, "val": val_lists,
         "names": {i: c for i, c in enumerate(ctx.release.classes)}}, sort_keys=False), encoding="utf-8")
     args = {**training_args(ctx), "data": str(data_yaml), "project": str((diag / "runs").resolve()), "name": NAME}
+    if ctx.cfg.get("dry_run"):
+        print(f"[dry-run] would train {NAME} from {weights['path'] or tcfg['arch']} on {data_yaml}")
+        return {"sha256": "dry-run", "n_train_images": sum(len(ctx.manifest(f"{m}_train")) for m in mans)}
     last = diag / "runs" / NAME / "weights" / "last.pt"
     if resume and last.exists():
         model = YOLO(str(last))
