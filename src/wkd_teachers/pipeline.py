@@ -25,7 +25,7 @@ from wkd_data.caches import (
 )
 from wkd_data.config import config_sha256
 from wkd_data.detect_protocol import DETECTOR_FAMILY, INFERENCE_PROTOCOL, WeightsError, check_pretrained_weights
-from wkd_data.constants import CLASS_MAP_VERSION, CLASSES, PROTOCOL_VERSION, TEACHERS
+from wkd_data.constants import CLASSES, TEACHERS, profile as data_profile
 from wkd_data.metrics import evaluate_grouped, flatten_metrics
 from wkd_data.reader import DataRelease
 from wkd_data.release import build_release, input_artifact, package_versions, write_release
@@ -38,7 +38,7 @@ from .yolo_data import YoloExport
 LOG = logging.getLogger("wkd.teachers")
 TEACHER_MANIFESTS = {"T_benign": "teacher_benign", "T_rain": "teacher_rain", "T_fog": "teacher_fog", "T_snow": "teacher_snow"}
 REQUIRED_CACHE_MANIFESTS = ["student_train", "student_val"]
-TEST_PREFIXES = ("bdd_test", "bdd_real_fog_test", "acdc", "synthetic_", "undefined_weather")
+TEST_PREFIXES = ("bdd_test", "bdd_real_fog_test", "acdc", "synthetic_", "undefined_weather", "test_")  # v4 + v6
 
 
 ConfigError = WeightsError  # protocol violations in the config or the pinned inputs
@@ -76,9 +76,11 @@ def check_ultralytics_version(expected: str | None, smoke: bool = False) -> str 
     return installed
 
 
-def check_cache_coverage(root: str | Path, manifests: dict[str, list[dict]], teachers: list[str] = TEACHERS) -> None:
+def check_cache_coverage(root: str | Path, manifests: dict[str, list[dict]], teachers: list[str] = TEACHERS,
+                         num_classes: int | None = None) -> None:
     """Every cached manifest must hold exactly its rows (same order) for exactly the protocol teachers."""
     root = Path(root)
+    nc = len(CLASSES) if num_classes is None else int(num_classes)
     for man, rows in manifests.items():
         ids = [r["sample_id"] for r in rows]
         idx = read_json(root / man / "index.json")
@@ -91,8 +93,8 @@ def check_cache_coverage(root: str | Path, manifests: dict[str, list[dict]], tea
             c = load_detection_cache(root / man / f"{t}.npz")
             if [str(s) for s in c.sample_ids] != ids:
                 raise RuntimeError(f"{man}/{t}: cache does not cover exactly the manifest rows")
-            if c.probs.shape[1] != len(CLASSES):
-                raise RuntimeError(f"{man}/{t}: {c.probs.shape[1]} class scores != {len(CLASSES)}")
+            if c.probs.shape[1] != nc:
+                raise RuntimeError(f"{man}/{t}: {c.probs.shape[1]} class scores != {nc}")
         rel = load_reliability(root / man / "reliability.npz")
         if [str(s) for s in rel["sample_ids"]] != ids or rel["teachers"] != teachers:
             raise RuntimeError(f"{man}: reliability cache mismatch")
@@ -107,9 +109,10 @@ class TeacherContext:
         self.release = DataRelease.from_config(cfg)
         tcfg = cfg["teachers"]
         self.input_size = int(tcfg["input_size"])
-        self.release.check_compat(
-            CLASS_MAP_VERSION, input_size=None if self.smoke else self.input_size, allow_fixture=self.smoke
-        )
+        self.profile = cfg["data"].get("profile", "v4")          # v4 (data-v4) or v6 (data-v6)
+        self.protocol = data_profile(self.profile)["protocol"]
+        self.release.check_profile(self.profile, input_size=None if self.smoke else self.input_size,
+                                   allow_fixture=self.smoke)
         self.out = Path(cfg["output"]["path"])
         self.artifact = self.out / "artifact"
         self.work = self.out / "work"
@@ -163,7 +166,8 @@ def balance_report(ctx: TeacherContext) -> list[dict]:
         sids = [r["sample_id"] for r in rows]
         if len(set(sids)) != len(sids):
             raise RuntimeError(f"{man} contains duplicated sample ids (duplication is not a balancing method)")
-        per_class = collections.Counter(CLASSES[lab] for r in rows for lab in r["labels"])
+        classes = ctx.release.classes
+        per_class = collections.Counter(classes[lab] for r in rows for lab in r["labels"])
         types = collections.Counter("synthetic_" + r.get("fog_variant", "?") if r["is_synthetic"] else "real_" + r["weather"]
                                     for r in rows)
         n = len(rows)
@@ -171,7 +175,7 @@ def balance_report(ctx: TeacherContext) -> list[dict]:
             "teacher": t, "manifest": man, "images": n,
             "unique_sources": len({r["source_image_id"] for r in rows}),
             "boxes": sum(len(r["boxes"]) for r in rows),
-            **{f"boxes_{c.replace(' ', '_')}": per_class.get(c, 0) for c in CLASSES},
+            **{f"boxes_{c.replace(' ', '_')}": per_class.get(c, 0) for c in classes},
             "source_types": ";".join(f"{k}={v}" for k, v in sorted(types.items())),
             "synthetic_fraction": round(sum(r["is_synthetic"] for r in rows) / n, 4) if n else 0.0,
         })
@@ -319,7 +323,7 @@ def check_consistency(ctx: TeacherContext) -> dict:
 def freeze(ctx: TeacherContext, summary: dict, weights: dict | None = None, ultralytics: str | None = None) -> None:
     prev = read_json(ctx.artifact / "frozen_teachers.json") if (ctx.artifact / "frozen_teachers.json").exists() else {}
     write_json(ctx.artifact / "frozen_teachers.json", {
-        "protocol": PROTOCOL_VERSION,
+        "protocol": ctx.protocol,
         "family": DETECTOR_FAMILY,
         "class_map_version": ctx.release.class_map["version"],
         "input_size": ctx.input_size,
@@ -363,7 +367,7 @@ def evaluate_teachers(ctx: TeacherContext) -> Path:
                     continue
                 cache = ctx.predictions(t, man, predictor)
                 preds = {sid: cache.get(sid) for sid in map(str, cache.sample_ids)}
-                res = evaluate_grouped(rows, preds, len(names), group_key="weather", class_names=names,
+                res = evaluate_grouped(rows, preds, len(names), group_key=ecfg.get("group_key", "weather"), class_names=names,
                                        pr_score_threshold=ecfg.get("pr_score_threshold", 0.25))
                 for group, m in res.items():
                     rows_out.append({"teacher": t, "role": role, "manifest": man, "group": group,
@@ -431,7 +435,7 @@ def cache_targets(ctx: TeacherContext) -> Path:
             "reliability_features": RELIABILITY_FEATURES,
         })
         LOG.info("cached teacher targets for %s (%d images)", man, len(sids))
-    check_cache_coverage(root, {m: ctx.manifest(m) for m in ccfg["manifests"]})
+    check_cache_coverage(root, {m: ctx.manifest(m) for m in ccfg["manifests"]}, num_classes=ctx.release.num_classes)
     return root
 
 
@@ -443,7 +447,8 @@ def write_teachers_release(ctx: TeacherContext) -> dict:
         if not (ctx.artifact / needed).exists():
             raise RuntimeError(f"{needed} missing: run train/evaluate/cache scripts first")
     mv = ctx.release.manifest_version
-    check_cache_coverage(ctx.artifact / "teacher_targets" / mv, {m: ctx.manifest(m) for m in ctx.cfg["cache"]["manifests"]})
+    check_cache_coverage(ctx.artifact / "teacher_targets" / mv, {m: ctx.manifest(m) for m in ctx.cfg["cache"]["manifests"]},
+                         num_classes=ctx.release.num_classes)
     inputs = [ctx.release.as_input_artifact()]
     pw = frozen.get("pretrained_weights") or {}
     if pw.get("sha256"):
@@ -453,7 +458,7 @@ def write_teachers_release(ctx: TeacherContext) -> dict:
         "teachers", ctx.cfg["artifact"]["version"], inputs,
         config_sha256(ctx.cfg), int(ctx.cfg["seed"]), source_dir=Path(__file__).parent,
         extra={
-            "protocol": PROTOCOL_VERSION,
+            "protocol": ctx.protocol,
             "artifact_path": ctx.cfg["artifact"]["path_in_repo"],
             "family": DETECTOR_FAMILY,
             "teacher_arch": ctx.cfg["teachers"]["arch"],

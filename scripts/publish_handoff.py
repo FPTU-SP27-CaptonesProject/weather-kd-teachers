@@ -25,7 +25,8 @@ def main() -> int:
     ctx = TeacherContext(cfg)
     frozen = verify_frozen(ctx)
     mv = ctx.release.manifest_version
-    check_cache_coverage(ctx.artifact / "teacher_targets" / mv, {m: ctx.manifest(m) for m in cfg["cache"]["manifests"]})
+    check_cache_coverage(ctx.artifact / "teacher_targets" / mv, {m: ctx.manifest(m) for m in cfg["cache"]["manifests"]},
+                         num_classes=ctx.release.num_classes)
     receipt = ctx.out / "upload_receipt.json"
     if not receipt.exists():
         print(f"no upload receipt at {receipt}: run upload_artifacts.py first")

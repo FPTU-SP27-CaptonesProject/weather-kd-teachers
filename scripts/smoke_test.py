@@ -23,7 +23,8 @@ def main() -> int:
     csv_path = evaluate_teachers(ctx)
     root = cache_targets(ctx)
     rel = write_teachers_release(ctx)
-    check_cache_coverage(root, {m: ctx.manifest(m) for m in cfg["cache"]["manifests"]})
+    check_cache_coverage(root, {m: ctx.manifest(m) for m in cfg["cache"]["manifests"]},
+                         num_classes=ctx.release.num_classes)
     for man in cfg["cache"]["manifests"]:
         rows = ctx.manifest(man)
         for t in ctx.teacher_names:
