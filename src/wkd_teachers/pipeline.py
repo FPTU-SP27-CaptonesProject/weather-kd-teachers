@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import csv
 import logging
+import math
 import shutil
 from pathlib import Path
 
@@ -43,6 +44,14 @@ TEST_PREFIXES = ("bdd_test", "bdd_real_fog_test", "acdc", "synthetic_", "undefin
 
 ConfigError = WeightsError  # protocol violations in the config or the pinned inputs
 
+# Ultralytics detection augmentation (8.4.228 default.yaml). teachers.augmentation must list every key (v6), so the
+# policy is written in the config, not inherited silently from the library defaults.
+AUGMENTATION_KEYS = ("hsv_h", "hsv_s", "hsv_v", "degrees", "translate", "scale", "shear", "perspective", "flipud",
+                     "fliplr", "bgr", "mosaic", "mixup", "cutmix", "copy_paste")
+AUGMENTATION_MIN_ACTIVE = ("hsv_s", "hsv_v", "translate", "scale", "fliplr", "mosaic")  # must all be > 0 (v6)
+BUDGET_MODES = ("equal_epochs", "equal_steps")
+BUDGET_SCALED_ARGS = ("epochs", "warmup_epochs", "close_mosaic", "patience")  # per teacher under equal_steps
+
 
 # ------------------------------------------------------------------ static checks
 def validate_teacher_config(cfg: dict) -> None:
@@ -64,6 +73,55 @@ def validate_teacher_config(cfg: dict) -> None:
         raise ConfigError(f"cache.manifests must include {missing}")
     if cfg.get("predict", {}).get("protocol", INFERENCE_PROTOCOL) != INFERENCE_PROTOCOL:
         raise ConfigError(f"predict.protocol must be {INFERENCE_PROTOCOL}")
+    mode = (t.get("budget") or {}).get("mode", "equal_epochs")
+    if mode not in BUDGET_MODES:
+        raise ConfigError(f"teachers.budget.mode must be one of {BUDGET_MODES}, got {mode!r}")
+    if cfg.get("data", {}).get("profile", "v4") != "v4" or "augmentation" in t:
+        check_augmentation(t.get("augmentation"), smoke=bool(cfg.get("smoke")))
+
+
+def check_augmentation(aug: dict | None, smoke: bool = False) -> dict:
+    """teachers.augmentation: every Ultralytics detection augmentation key written out, the core ones switched on."""
+    aug = dict(aug or {})
+    missing = [k for k in AUGMENTATION_KEYS if k not in aug]
+    unknown = [k for k in aug if k not in AUGMENTATION_KEYS]
+    off = [k for k in AUGMENTATION_MIN_ACTIVE if float(aug.get(k, 0) or 0) <= 0]
+    problems = ([f"missing {missing}"] if missing else []) + ([f"unknown {unknown}"] if unknown else []) + \
+               ([f"switched off {off}"] if off and not smoke else [])
+    if problems:
+        raise ConfigError("teachers.augmentation: " + "; ".join(problems))
+    return aug
+
+
+def budget_plan(sizes: dict[str, int], tcfg: dict) -> dict[str, dict]:
+    """Per-teacher training length.
+
+    equal_epochs (v4): every teacher runs ``train.epochs`` epochs, so a bigger train set gets more optimiser steps.
+    equal_steps: every teacher gets the same number of optimiser steps S (default: ``train.epochs`` epochs of the
+    smallest teacher). epochs_k = round(S / batches_k); warm-up and close_mosaic keep the same share of training as
+    for the smallest teacher; early stopping is off (patience 0) so no teacher stops before its budget.
+    """
+    train, common = dict(tcfg.get("train", {})), dict(tcfg.get("common", {}))
+    budget = dict(tcfg.get("budget") or {})
+    mode = budget.get("mode", "equal_epochs")
+    batch, epochs = int(common.get("batch", train.get("batch", 16))), int(train["epochs"])
+    nb = {t: max(1, math.ceil(n / batch)) for t, n in sizes.items()}
+    if mode == "equal_epochs":
+        return {t: {"mode": mode, "images": sizes[t], "batches_per_epoch": nb[t], "epochs": epochs,
+                    "steps": epochs * nb[t], "overrides": {}} for t in sizes}
+    ref = min(nb, key=nb.get)
+    steps = int(budget.get("steps") or epochs * nb[ref])
+    warmup_steps = float(train.get("warmup_epochs", 3.0)) * nb[ref]
+    close_share = float(train.get("close_mosaic", common.get("close_mosaic", 0))) / epochs
+    plan = {}
+    for t, n in sizes.items():
+        e = max(1, round(steps / nb[t]))
+        close = max(1, round(close_share * e)) if close_share > 0 else 0
+        plan[t] = {"mode": mode, "images": n, "batches_per_epoch": nb[t], "epochs": e, "steps": e * nb[t],
+                   "target_steps": steps, "reference_teacher": ref,
+                   "overrides": {"epochs": e, "warmup_epochs": round(warmup_steps / nb[t], 4),
+                                 "close_mosaic": close, "patience": 0}}
+    return plan
 
 
 def check_ultralytics_version(expected: str | None, smoke: bool = False) -> str | None:
@@ -200,9 +258,10 @@ def balance_report(ctx: TeacherContext) -> list[dict]:
 
 # ------------------------------------------------------------------ training
 def training_args(ctx: TeacherContext) -> dict:
-    """The single hyper-parameter set shared by all teachers."""
+    """The single hyper-parameter set shared by all teachers (budget_plan may then set the per-teacher length)."""
     tcfg = ctx.cfg["teachers"]
-    return {**dict(tcfg.get("common", {})), **dict(tcfg.get("train", {})), "imgsz": ctx.input_size,
+    return {**dict(tcfg.get("common", {})), **dict(tcfg.get("augmentation") or {}), **dict(tcfg.get("train", {})),
+            "imgsz": ctx.input_size,
             "seed": int(ctx.cfg["seed"]), "deterministic": True, "plots": False, "val": True, "exist_ok": True}
 
 
@@ -220,6 +279,9 @@ def export_and_train(ctx: TeacherContext) -> dict:
     summary = read_json(frozen_path)["teachers"] if frozen_path.exists() else {}
     init = weights["path"] or tcfg["arch"]
     only = select_teachers(tcfg.get("only"))
+    sizes = {t: len(ctx.manifest(f"{TEACHER_MANIFESTS[t]}_train")) for t in ctx.teacher_names}
+    plan = budget_plan(sizes, tcfg)
+    write_budget(ctx, plan)
     for teacher in ctx.teacher_names:
         if teacher not in only:
             LOG.info("skip %s (teachers.only=%s)", teacher, only)
@@ -234,7 +296,8 @@ def export_and_train(ctx: TeacherContext) -> dict:
         if ctx.ckpt(teacher).exists() and teacher in summary and not ctx.cfg.get("retrain", False):
             LOG.info("%s already frozen at %s (set retrain: true to redo)", teacher, ctx.ckpt(teacher))
             continue
-        args = {**args_common, "data": str(data_yaml), "project": str((ctx.work / "runs").resolve()), "name": teacher}
+        args = {**args_common, **plan[teacher]["overrides"], "data": str(data_yaml),
+                "project": str((ctx.work / "runs").resolve()), "name": teacher}
         last = ctx.work / "runs" / teacher / "weights" / "last.pt"
         if tcfg.get("resume") and last.exists():
             # Ultralytics restores model, optimizer, EMA, epoch and its saved train args from last.pt
@@ -265,10 +328,26 @@ def export_and_train(ctx: TeacherContext) -> dict:
             "n_real_bdd_fog_images": sum(1 for r in rows_train if r["weather"] == "foggy" and not r["is_synthetic"]),
             "n_synthetic_images": sum(1 for r in rows_train if r["is_synthetic"]),
             "selected_by": f"Ultralytics best fitness on {man}_val",
+            "budget": {k: v for k, v in plan[teacher].items() if k != "overrides"},
             "train_args": {k: v for k, v in args.items() if k not in {"project", "data"}},
         }
         freeze(ctx, summary, weights, installed)  # write after every teacher (resumable)
     return summary
+
+
+def write_budget(ctx: TeacherContext, plan: dict[str, dict]) -> None:
+    """teacher_budget.csv: images, batches/epoch, epochs and optimiser steps per teacher."""
+    path = ctx.artifact / "teacher_budget.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cols = ["teacher", "mode", "images", "batches_per_epoch", "epochs", "steps", "target_steps", "reference_teacher",
+            "warmup_epochs", "close_mosaic", "patience"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for t, p in plan.items():
+            w.writerow({"teacher": t, **p, **p["overrides"]})
+    LOG.info("teacher budget (%s): %s", next(iter(plan.values()))["mode"],
+             {t: (p["epochs"], p["steps"]) for t, p in plan.items()})
 
 
 def select_teachers(only) -> list[str]:
@@ -290,6 +369,11 @@ def check_consistency(ctx: TeacherContext) -> dict:
     import torch
 
     seen = {}
+    mode = (ctx.cfg["teachers"].get("budget") or {}).get("mode", "equal_epochs")
+    recipe_keys = ("epochs", "optimizer", "lr0", "lrf", "momentum", "weight_decay", "batch", "cos_lr",
+                   "close_mosaic") + AUGMENTATION_KEYS
+    if mode == "equal_steps":  # length differs per teacher by design; the optimiser-step budget is checked instead
+        recipe_keys = tuple(k for k in recipe_keys if k not in BUDGET_SCALED_ARGS)
     for t in ctx.teacher_names:
         ck = torch.load(ctx.ckpt(t), map_location="cpu", weights_only=False)
         model = ck.get("ema") or ck["model"]
@@ -299,9 +383,7 @@ def check_consistency(ctx: TeacherContext) -> dict:
         targs = dict(ck.get("train_args") or {})
         seen[t] = {"backbone": yaml_cfg.get("backbone"), "head": yaml_cfg.get("head"), "scale": yaml_cfg.get("scale"),
                    "nc": yaml_cfg.get("nc"), "names": names, "imgsz": targs.get("imgsz"), "yolo26": is_yolo26(model),
-                   "recipe": {k: targs.get(k) for k in ("epochs", "optimizer", "lr0", "lrf", "momentum", "weight_decay",
-                                                        "batch", "mosaic", "mixup", "fliplr", "hsv_h", "degrees",
-                                                        "translate", "scale", "close_mosaic", "cos_lr")}}
+                   "recipe": {k: targs.get(k) for k in recipe_keys}}
     ref = seen[TEACHERS[0]]
     problems = []
     for t, s in seen.items():
@@ -314,6 +396,14 @@ def check_consistency(ctx: TeacherContext) -> dict:
             problems.append(f"{t} class names != release class map")
         if s["imgsz"] != ctx.input_size:
             problems.append(f"{t} trained at {s['imgsz']} != {ctx.input_size}")
+    if mode == "equal_steps":
+        frozen = read_json(ctx.artifact / "frozen_teachers.json")["teachers"]
+        budgets = {t: frozen[t].get("budget") or {} for t in ctx.teacher_names}
+        steps = {t: b.get("steps") for t, b in budgets.items()}
+        if any(v is None for v in steps.values()):
+            problems.append(f"equal_steps: missing step budget in frozen_teachers.json ({steps})")
+        elif max(steps.values()) - min(steps.values()) > max(b["batches_per_epoch"] for b in budgets.values()):
+            problems.append(f"equal_steps: optimiser steps differ by more than one epoch ({steps})")
     if problems:
         raise RuntimeError("teacher consistency check failed: " + "; ".join(problems))
     return {"ok": True, "family": DETECTOR_FAMILY, "arch_scale": ref["scale"], "nc": ref["nc"], "imgsz": ref["imgsz"],

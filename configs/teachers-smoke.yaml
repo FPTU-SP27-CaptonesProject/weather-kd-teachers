@@ -13,5 +13,8 @@ teachers:
   pretrained_weights_sha256: null
   input_size: 160
   common: {batch: 8, workers: 0, device: cpu, amp: false, patience: 0, close_mosaic: 0, verbose: false}
-  train: {epochs: 1, lr0: 0.01, lrf: 0.01, warmup_epochs: 0, mosaic: 1.0, mixup: 0.0, fliplr: 0.5}
+  budget: {mode: equal_steps, steps: null}
+  augmentation: {hsv_h: 0.015, hsv_s: 0.7, hsv_v: 0.4, degrees: 0.0, translate: 0.1, scale: 0.5, shear: 0.0,
+                 perspective: 0.0, flipud: 0.0, fliplr: 0.5, bgr: 0.0, mosaic: 1.0, mixup: 0.0, cutmix: 0.0, copy_paste: 0.0}
+  train: {epochs: 1, lr0: 0.01, lrf: 0.01, warmup_epochs: 0}
 predict: {device: cpu, half: false, batch_size: 8, conf_min: 0.001}

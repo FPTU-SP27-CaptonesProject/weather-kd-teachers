@@ -203,3 +203,64 @@ def test_select_teachers_for_single_teacher_recovery():
     assert select_teachers(["rain"]) == ["T_rain"] and select_teachers(["T_fog", "snow"]) == ["T_fog", "T_snow"]
     with pytest.raises(ValueError):
         select_teachers(["clear"])
+
+
+# ------------------------------------------------------------------ budget + augmentation (teachers-v6)
+V6_SIZES = {"T_benign": 16000, "T_rain": 2790, "T_fog": 3986, "T_snow": 3899}  # data-v6 teacher_*_train
+
+
+def _v6_teachers():
+    return yaml.safe_load((CONFIGS / "teachers-v6.yaml").read_text(encoding="utf-8"))["teachers"]
+
+
+def test_equal_steps_gives_every_teacher_the_same_optimiser_steps():
+    from wkd_teachers.pipeline import budget_plan
+
+    plan = budget_plan(V6_SIZES, _v6_teachers())
+    assert plan["T_rain"]["epochs"] == 80 and plan["T_rain"]["reference_teacher"] == "T_rain"
+    assert {t: p["target_steps"] for t, p in plan.items()} == dict.fromkeys(V6_SIZES, 80 * 175)
+    assert plan["T_benign"]["epochs"] == 14 and plan["T_benign"]["steps"] == 14000
+    spread = max(p["steps"] for p in plan.values()) - min(p["steps"] for p in plan.values())
+    assert spread <= max(p["batches_per_epoch"] for p in plan.values())
+    for p in plan.values():  # warm-up and close_mosaic keep the reference share; no early stop before the budget
+        o = p["overrides"]
+        assert abs(o["warmup_epochs"] * p["batches_per_epoch"] - 3 * 175) < 1
+        assert o["patience"] == 0 and 1 <= o["close_mosaic"] <= o["epochs"]
+    assert plan["T_rain"]["overrides"]["close_mosaic"] == 10 and plan["T_benign"]["overrides"]["close_mosaic"] == 2
+
+
+def test_equal_epochs_keeps_v4_behaviour():
+    from wkd_teachers.pipeline import budget_plan
+
+    tcfg = yaml.safe_load((CONFIGS / "teachers-v4.yaml").read_text(encoding="utf-8"))["teachers"]
+    plan = budget_plan(V6_SIZES, tcfg)
+    assert all(p["overrides"] == {} and p["epochs"] == tcfg["train"]["epochs"] for p in plan.values())
+    explicit = budget_plan(V6_SIZES, {**_v6_teachers(), "budget": {"mode": "equal_steps", "steps": 5000}})
+    assert explicit["T_benign"]["epochs"] == 5 and explicit["T_rain"]["epochs"] == round(5000 / 175)
+
+
+def test_v6_augmentation_is_written_out_and_switched_on():
+    from wkd_teachers.pipeline import AUGMENTATION_KEYS, check_augmentation
+
+    aug = check_augmentation(_v6_teachers()["augmentation"])
+    assert set(aug) == set(AUGMENTATION_KEYS)
+    assert aug["mosaic"] > 0 and aug["hsv_v"] > 0 and aug["scale"] > 0 and aug["fliplr"] > 0
+    with pytest.raises(ConfigError, match="missing"):
+        check_augmentation({k: v for k, v in aug.items() if k != "hsv_v"})
+    with pytest.raises(ConfigError, match="switched off"):
+        check_augmentation({**aug, "mosaic": 0.0})
+    with pytest.raises(ConfigError, match="unknown"):
+        check_augmentation({**aug, "blur": 0.1})
+
+
+def test_v6_config_requires_augmentation_and_known_budget_mode():
+    cfg = load_yaml(CONFIGS / "teachers-v6.yaml")
+    validate_teacher_config(cfg)
+    no_aug = copy.deepcopy(cfg)
+    no_aug["teachers"].pop("augmentation")
+    with pytest.raises(ConfigError, match="augmentation"):
+        validate_teacher_config(no_aug)
+    bad = copy.deepcopy(cfg)
+    bad["teachers"]["budget"] = {"mode": "equal_compute"}
+    with pytest.raises(ConfigError, match="budget.mode"):
+        validate_teacher_config(bad)
