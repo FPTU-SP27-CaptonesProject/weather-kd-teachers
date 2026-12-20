@@ -29,8 +29,12 @@ BDD100K + SODA10M + STF + MUSES, box-aware synthetic fog filling `teacher_fog_tr
   `test_acdc_{fog,night,rain,snow}`, `test_bdd_undefined`, `test_compound_weather_real` (reported separately).
 
 ```
-python scripts/train_teachers.py --config configs/teachers-v6.yaml   # set data.revision to the commit of tag data-v6
+WKD_CONFIG=configs/teachers-v6.yaml ./scripts/run_real.sh --input-lock configs/input.local.yaml --dry-run
+WKD_CONFIG=configs/teachers-v6.yaml ./scripts/run_real.sh --input-lock configs/input.local.yaml --teacher all
 ```
+`configs/input.local.yaml` points `handoffs.data` at `handoff-data-v6.yaml` (Hub `releases/data-v6/`); the handoff
+sets `data.revision` (tag `data-v6.1` = `bc455ef5`, real-fog train/val re-balanced; tag `data-v6` = `a10941cf` is the
+superseded first release). The run writes `handoff-teachers-v6.yaml`.
 Smoke tests still run on the v4 fixture (`configs/teachers-smoke.yaml`).
 
 ## 1. Purpose and scope

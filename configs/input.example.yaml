@@ -1,5 +1,7 @@
 # Input lock of Module 2.  Copy to configs/input.local.yaml (git-ignored) or pass the handoff directly:
 #   ./scripts/run_real.sh --input-lock /workspace/handoffs/handoff-data-v4.yaml
+# protocol v6: point handoffs.data at handoff-data-v6.yaml (its revision = tag data-v6.1) and run with
+#   WKD_CONFIG=configs/teachers-v6.yaml ./scripts/run_real.sh --input-lock configs/input.local.yaml
 handoffs:
   data: /workspace/handoffs/handoff-data-v4.yaml          # from the owner of weather-kd-data
 set:
