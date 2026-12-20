@@ -9,7 +9,7 @@ upload_artifacts.py and a clean git checkout.  The handoff records the sha256 of
 import sys
 from pathlib import Path
 
-from wkd_data.handoff import HANDOFF_NAME, HandoffError, publish_handoff
+from wkd_data.handoff import handoff_name, HandoffError, publish_handoff
 from wkd_data.utils import read_json
 from wkd_teachers.cli import parse
 from wkd_teachers.pipeline import TeacherContext, check_cache_coverage, verify_frozen
@@ -25,12 +25,13 @@ def main() -> int:
     ctx = TeacherContext(cfg)
     frozen = verify_frozen(ctx)
     mv = ctx.release.manifest_version
-    check_cache_coverage(ctx.artifact / "teacher_targets" / mv, {m: ctx.manifest(m) for m in cfg["cache"]["manifests"]})
+    check_cache_coverage(ctx.artifact / "teacher_targets" / mv, {m: ctx.manifest(m) for m in cfg["cache"]["manifests"]},
+                         num_classes=ctx.release.num_classes)
     receipt = ctx.out / "upload_receipt.json"
     if not receipt.exists():
         print(f"no upload receipt at {receipt}: run upload_artifacts.py first")
         return 2
-    out = Path(cfg["_args"].get("out") or ctx.out / HANDOFF_NAME.format(kind="teachers"))
+    out = Path(cfg["_args"].get("out") or ctx.out / handoff_name("teachers", cfg["data"].get("profile", "v4")))
     try:
         h = publish_handoff(
             "teachers", ctx.artifact, read_json(receipt), cfg,

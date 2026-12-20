@@ -9,6 +9,22 @@ Module 1 data-v4 ──handoff-data-v4.yaml──> [Module 2 teachers] ──han
                  └────────────────────────> Module 3 WeatherNet (runs in parallel, independent of you)
 ```
 
+## 0. data-v6 (protocol v6)
+
+`configs/teachers-v6.yaml` trains the same four YOLO26l teachers (same recipe and budget as v4) on
+`releases/data-v6` (`data.profile: v6`): 2 classes (`Car`, `LargeVehicle`), real adverse-weather pools from
+BDD100K + SODA10M + STF + MUSES, box-aware synthetic fog filling `teacher_fog_train`. Differences from v4:
+
+- the release is checked with `DataRelease.check_profile(data.profile)`; class names and count come from the release;
+- `teachers.balance.action: warn` (v6 pools are real-weather sized: T_benign 16,000 vs T_rain 2,790 train images);
+- evaluation groups by `weather_protocol`; test manifests `test_{benign,rain,snow,fog}` (main table),
+  `test_acdc_{fog,night,rain,snow}`, `test_bdd_undefined`, `test_compound_weather_real` (reported separately).
+
+```
+python scripts/train_teachers.py --config configs/teachers-v6.yaml   # set data.revision to the commit of tag data-v6
+```
+Smoke tests still run on the v4 fixture (`configs/teachers-smoke.yaml`).
+
 ## 1. Purpose and scope
 
 Trains, evaluates and freezes exactly **four single-condition teachers**, `T_benign`, `T_rain`, `T_fog` and
