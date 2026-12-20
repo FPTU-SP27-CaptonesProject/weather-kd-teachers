@@ -11,11 +11,19 @@ Module 1 data-v4 ──handoff-data-v4.yaml──> [Module 2 teachers] ──han
 
 ## 0. data-v6 (protocol v6)
 
-`configs/teachers-v6.yaml` trains the same four YOLO26l teachers (same recipe and budget as v4) on
+`configs/teachers-v6.yaml` trains the same four YOLO26l teachers (same recipe as v4, equal-step budget) on
 `releases/data-v6` (`data.profile: v6`): 2 classes (`Car`, `LargeVehicle`), real adverse-weather pools from
 BDD100K + SODA10M + STF + MUSES, box-aware synthetic fog filling `teacher_fog_train`. Differences from v4:
 
 - the release is checked with `DataRelease.check_profile(data.profile)`; class names and count come from the release;
+- `teachers.budget.mode: equal_steps`: every teacher gets the same number of optimiser steps (default
+  `train.epochs` epochs of the smallest teacher: 80 x ceil(2,790/16) = 14,000), so T_benign (16,000 images) runs
+  14 epochs and T_rain 80. Warm-up and `close_mosaic` keep the smallest teacher's share; early stopping is off.
+  The plan is written to `artifact/teacher_budget.csv` and each teacher's `budget` in `frozen_teachers.json`;
+  `check_consistency` fails if the steps differ by more than one epoch. `equal_epochs` keeps the v4 behaviour;
+- `teachers.augmentation` lists every Ultralytics 8.4.228 detection augmentation key (colour jitter, translate,
+  scale, horizontal flip, mosaic on; rotation, vertical flip, mixup, cutmix, copy-paste off); the config is
+  refused if a key is missing or a core one (hsv_s, hsv_v, translate, scale, fliplr, mosaic) is switched off;
 - `teachers.balance.action: warn` (v6 pools are real-weather sized: T_benign 16,000 vs T_rain 2,790 train images);
 - evaluation groups by `weather_protocol`; test manifests `test_{benign,rain,snow,fog}` (main table),
   `test_acdc_{fog,night,rain,snow}`, `test_bdd_undefined`, `test_compound_weather_real` (reported separately).

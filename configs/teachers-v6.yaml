@@ -1,6 +1,7 @@
 # Module 2 — teachers-v6 (protocol weather-kd-protocol-v6, data-v6: 2 classes Car / LargeVehicle, real
 # adverse-weather pools BDD100K + SODA10M + STF + MUSES, box-aware synthetic fog in teacher_fog_train).
-# Same four teachers, arch, recipe and budget as teachers-v4; only the data release changes.
+# Same four teachers, arch and recipe as teachers-v4. Budget: equal optimiser steps per teacher (not equal epochs),
+# because the v6 train sets differ in size (T_benign 16,000 vs T_rain 2,790 images); augmentation written out.
 seed: 2027
 
 data:
@@ -30,6 +31,9 @@ teachers:
   balance:
     max_image_ratio: 1.5
     action: warn                          # data-v6 pools are real-weather sized (T_benign 16,000 vs T_rain 2,790): reported, not failed
+  budget:                                 # same number of optimiser steps for every teacher (pipeline.budget_plan)
+    mode: equal_steps                     # equal_epochs = v4 behaviour (bigger set -> more steps)
+    steps: null                           # null = train.epochs x ceil(smallest train set / batch) = 80 x ceil(2,790/16) = 14,000
   common:                                 # identical for every teacher
     batch: 16
     workers: 8
@@ -42,14 +46,27 @@ teachers:
     amp: true
     patience: 30
     cache: false
-  train:                                  # identical budget + augmentation policy for every teacher
-    epochs: 80
+  augmentation:                           # identical for every teacher; every Ultralytics 8.4.228 detection key listed
+    hsv_h: 0.015                          # colour jitter (hue / saturation / brightness)
+    hsv_s: 0.7
+    hsv_v: 0.4
+    degrees: 0.0                          # no rotation: dashcam horizon stays level
+    translate: 0.1
+    scale: 0.5                            # random zoom 0.5-1.5x
+    shear: 0.0
+    perspective: 0.0
+    flipud: 0.0                           # no vertical flip (sky stays up)
+    fliplr: 0.5
+    bgr: 0.0
+    mosaic: 1.0                           # 4-image mosaic, switched off for the last close_mosaic epochs
+    mixup: 0.0
+    cutmix: 0.0
+    copy_paste: 0.0                       # needs polygon labels (boxes only here)
+  train:                                  # identical recipe for every teacher; length set by budget
+    epochs: 80                            # reference: the smallest teacher runs exactly this many epochs
     lr0: 0.01
     lrf: 0.01
-    warmup_epochs: 3
-    mosaic: 1.0
-    mixup: 0.0
-    fliplr: 0.5
+    warmup_epochs: 3                      # in epochs of the smallest teacher (same number of steps for all)
 
 predict:
   protocol: yolo26-end2end-topk-v1        # one-to-one head, no NMS (frozen for teachers AND students)
