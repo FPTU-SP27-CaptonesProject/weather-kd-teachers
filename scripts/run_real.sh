@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Real run of Module 2 (Member 2): handoff-data-v4.yaml -> four YOLO26l teachers + KD caches -> handoff-teachers-v4.yaml.
+# Real run of Module 2 (Member 2): handoff-data-<p>.yaml -> four YOLO26l teachers + KD caches -> handoff-teachers-<p>.yaml,
+# <p> = data.profile of the config (v4 by default; WKD_CONFIG=configs/teachers-v6.yaml for protocol v6).
 #
 #   ./scripts/run_real.sh --input-lock /workspace/handoffs/handoff-data-v4.yaml [--teacher all|benign|rain|fog|snow]
 #                         [--profile rtx-4090] [--resume | --new-run] [--dry-run]
+#   WKD_CONFIG=configs/teachers-v6.yaml ./scripts/run_real.sh --input-lock configs/input.local.yaml ...
 #
 # --teacher X trains (or recovers) one teacher and stops; the transaction stays open.  Evaluation, calibration,
 # KD caching, upload and the handoff run only once all four teachers are frozen (run again with --teacher all
@@ -15,8 +17,13 @@ while [[ $# -gt 0 ]]; do
   if [[ "$1" == "--teacher" ]]; then TEACHER="$2"; shift 2; else ARGS+=("$1"); shift; fi
 done
 parse_common ${ARGS[@]+"${ARGS[@]}"}
-[[ ${#INPUT_LOCKS[@]} -ge 1 ]] || die "--input-lock handoff-data-v4.yaml is required"
 CONFIG="${WKD_CONFIG:-configs/teachers-v4.yaml}"
+[[ -f "$REPO_DIR/$CONFIG" ]] || die "config not found: $CONFIG"
+# data profile of the config names the handoffs (handoff-teachers-v4.yaml / handoff-teachers-v6.yaml)
+DATA_PROFILE="$(cd "$REPO_DIR" && PY -c 'import sys, yaml; print((yaml.safe_load(open(sys.argv[1])).get("data") or {}).get("profile") or "v4")' "$CONFIG")"
+[[ ${#INPUT_LOCKS[@]} -ge 1 ]] || die "--input-lock handoff-data-$DATA_PROFILE.yaml is required"
+HANDOFF_OUT="handoff-teachers-$DATA_PROFILE.yaml"
+log "config $CONFIG (data profile $DATA_PROFILE) -> $HANDOFF_OUT"
 OUT="$WKD_ROOT/out/$(lock_id)"
 mapfile -t A < <(common_py_args)
 A+=(--output-path "$OUT")
@@ -41,6 +48,6 @@ fi
 step evaluate PY scripts/evaluate_teachers.py     --config "$CONFIG" "${A[@]}"
 step cache    PY scripts/cache_teacher_targets.py --config "$CONFIG" "${A[@]}"
 step upload   PY scripts/upload_artifacts.py      --config "$CONFIG" "${A[@]}"
-step handoff  PY scripts/publish_handoff.py       --config "$CONFIG" "${A[@]}" --out "$OUT/handoff-teachers-v4.yaml"
-copy_handoff "$OUT/handoff-teachers-v4.yaml"
+step handoff  PY scripts/publish_handoff.py       --config "$CONFIG" "${A[@]}" --out "$OUT/$HANDOFF_OUT"
+copy_handoff "$OUT/$HANDOFF_OUT"
 txn_success
