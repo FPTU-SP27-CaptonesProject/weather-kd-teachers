@@ -1,0 +1,97 @@
+# Module 2 — teachers-v6-ft: the four teachers of teachers-v6 re-trained FROM the frozen teachers-v6 T_benign instead of
+# COCO (hub card E-004).  T_benign here = T_benign-cont (T_benign trained on, same steps: control for "more steps");
+# T_rain / T_fog / T_snow = T_benign finetuned on the weather pool only (no benign replay).  Same data, recipe,
+# augmentation and evaluator as teachers-v6; changed: init (teachers.init_from), lr0 0.001, warm-up 1 epoch.
+seed: 2027
+
+data:
+  repo_id: doancuavahk/weather-kd-bdd100k-acdc-processed   # PROCESSED repo, never the raw repo
+  revision: "<data-v6-commit-sha>"       # commit of tag data-v6 (handoff-data-v6.yaml)
+  release_path: releases/data-v6
+  profile: v6                             # wkd_data.constants.PROFILES["v6"]: protocol v6, class map car2-v1
+  local_dir: null
+
+output:
+  path: work/teachers-v6-ft               # artifact/ is what gets uploaded
+  repo_id: <HF_ORG>/weather-kd-teachers   # Hugging Face MODEL repo
+
+artifact:
+  version: v6-ft                          # handoff-teachers-v6-ft.yaml (run_real.sh)
+  path_in_repo: teachers-v6-ft            # never overwrites teachers-v6
+  tag: teachers-v6-ft
+
+teachers:
+  family: ultralytics-yolo26
+  arch: yolo26l.pt                        # COCO-pretrained YOLO26l detection checkpoint (official asset)
+  pretrained_weights_sha256: "<yolo26l.pt-sha256>"   # = protocol-v4 value; build refuses a mismatch
+  init_from:                              # every teacher starts from the frozen teachers-v6 T_benign (sha256 verified)
+    repo_id: <HF_ORG>/weather-kd-teachers
+    revision: "<teachers-v6-commit-sha>"  # commit of the teachers-v6 upload (handoff-teachers-v6.yaml artifact.revision)
+    path: teachers-v6/checkpoints/T_benign.pt
+    sha256: "<T_benign-sha256>"           # frozen_teachers.json teachers.T_benign.sha256 of teachers-v6
+  ultralytics_version: "8.4.228"          # = protocol-v4 value; build refuses another installed version
+  input_size: 640                         # must equal data-v6 preprocessing_config.json
+  names: [T_benign, T_rain, T_fog, T_snow] # fixed by protocol v4 (no T_all)
+  manifests: {T_benign: teacher_benign, T_rain: teacher_rain, T_fog: teacher_fog, T_snow: teacher_snow}
+  balance:
+    max_image_ratio: 1.5
+    action: warn                          # data-v6 pools are real-weather sized (T_benign 16,000 vs T_rain 2,790): reported, not failed
+  budget:                                 # same number of optimiser steps for every teacher (pipeline.budget_plan)
+    mode: equal_steps                     # equal_epochs = v4 behaviour (bigger set -> more steps)
+    steps: 14000                          # = teachers-v6 (80 x ceil(2,790/16)); written out, not derived
+  common:                                 # identical for every teacher
+    batch: 16
+    workers: 8
+    device: 0
+    optimizer: SGD
+    momentum: 0.937
+    weight_decay: 0.0005
+    cos_lr: true
+    close_mosaic: 10
+    amp: true
+    patience: 30
+    cache: false
+  augmentation:                           # identical for every teacher; every Ultralytics 8.4.228 detection key listed
+    hsv_h: 0.015                          # colour jitter (hue / saturation / brightness)
+    hsv_s: 0.7
+    hsv_v: 0.4
+    degrees: 0.0                          # no rotation: dashcam horizon stays level
+    translate: 0.1
+    scale: 0.5                            # random zoom 0.5-1.5x
+    shear: 0.0
+    perspective: 0.0
+    flipud: 0.0                           # no vertical flip (sky stays up)
+    fliplr: 0.5
+    bgr: 0.0
+    mosaic: 1.0                           # 4-image mosaic, switched off for the last close_mosaic epochs
+    mixup: 0.0
+    cutmix: 0.0
+    copy_paste: 0.0                       # needs polygon labels (boxes only here)
+  train:                                  # identical recipe for every teacher; length set by budget
+    epochs: 80                            # reference: the smallest teacher runs exactly this many epochs
+    lr0: 0.001                            # finetune from a trained teacher: 1/10 of teachers-v6
+    lrf: 0.01
+    warmup_epochs: 1                      # in epochs of the smallest teacher (175 steps for all)
+
+predict:
+  protocol: yolo26-end2end-topk-v1        # one-to-one head, no NMS (frozen for teachers AND students)
+  device: auto
+  half: true
+  batch_size: 32
+  conf_min: 0.05                          # keep low-score detections: KD uses soft scores
+  max_det: 100
+
+evaluate:
+  pr_score_threshold: 0.25
+  group_key: weather_protocol             # v6 rows mix source weather tags; group by protocol condition
+  val: [teacher_benign_val, teacher_rain_val, teacher_fog_val, teacher_snow_val]
+  # in-distribution test per pool (main table), then unseen-source ACDC, BDD undefined and real compound weather
+  test: [test_benign, test_rain, test_snow, test_fog, test_acdc_fog, test_acdc_night, test_acdc_rain,
+         test_acdc_snow, test_bdd_undefined, test_compound_weather_real]
+  optional_test: []
+
+cache:
+  calibration_manifest: student_val       # validation only — never a test protocol
+  calibration_iou: 0.5
+  reliability_conf: 0.25
+  manifests: [student_train, student_val]

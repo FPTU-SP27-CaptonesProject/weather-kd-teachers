@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Real run of Module 2 (Member 2): handoff-data-<p>.yaml -> four YOLO26l teachers + KD caches -> handoff-teachers-<p>.yaml,
-# <p> = data.profile of the config (v4 by default; WKD_CONFIG=configs/teachers-v6.yaml for protocol v6).
+# <p> = data.profile of the config (v4 by default; WKD_CONFIG=configs/teachers-v6.yaml for protocol v6); the teachers
+# handoff is named after artifact.version (v4, v6, v6-ft: WKD_CONFIG=configs/teachers-v6-ft.yaml, init from teachers-v6).
 #
 #   ./scripts/run_real.sh --input-lock /workspace/handoffs/handoff-data-v4.yaml [--teacher all|benign|rain|fog|snow]
 #                         [--profile rtx-4090] [--resume | --new-run] [--dry-run]
@@ -19,12 +20,16 @@ done
 parse_common ${ARGS[@]+"${ARGS[@]}"}
 CONFIG="${WKD_CONFIG:-configs/teachers-v4.yaml}"
 [[ -f "$REPO_DIR/$CONFIG" ]] || die "config not found: $CONFIG"
-# data profile of the config names the handoffs (handoff-teachers-v4.yaml / handoff-teachers-v6.yaml)
+# data profile of the config names the input handoff; artifact.version names the teachers handoff and, when it is not
+# the profile (v6-ft), the output folder, so a second artifact on the same data never reuses frozen teachers.
 DATA_PROFILE="$(cd "$REPO_DIR" && PY -c 'import sys, yaml; print((yaml.safe_load(open(sys.argv[1])).get("data") or {}).get("profile") or "v4")' "$CONFIG")"
+ARTIFACT_VERSION="$(cd "$REPO_DIR" && PY -c 'import sys, yaml; print((yaml.safe_load(open(sys.argv[1])).get("artifact") or {}).get("version") or "")' "$CONFIG")"
+ARTIFACT_VERSION="${ARTIFACT_VERSION:-$DATA_PROFILE}"
 [[ ${#INPUT_LOCKS[@]} -ge 1 ]] || die "--input-lock handoff-data-$DATA_PROFILE.yaml is required"
-HANDOFF_OUT="handoff-teachers-$DATA_PROFILE.yaml"
-log "config $CONFIG (data profile $DATA_PROFILE) -> $HANDOFF_OUT"
+HANDOFF_OUT="handoff-teachers-$ARTIFACT_VERSION.yaml"
+log "config $CONFIG (data profile $DATA_PROFILE, artifact $ARTIFACT_VERSION) -> $HANDOFF_OUT"
 OUT="$WKD_ROOT/out/$(lock_id)"
+[[ "$ARTIFACT_VERSION" != "$DATA_PROFILE" ]] && OUT="$OUT-$ARTIFACT_VERSION"
 mapfile -t A < <(common_py_args)
 A+=(--output-path "$OUT")
 RES=(); [[ $RESUME -eq 1 ]] && RES=(--resume)

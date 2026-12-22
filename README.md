@@ -37,6 +37,31 @@ sets `data.revision` (tag `data-v6.1` = `bc455ef5`, real-fog train/val re-balanc
 superseded first release). The run writes `handoff-teachers-v6.yaml`.
 Smoke tests still run on the v4 fixture (`configs/teachers-smoke.yaml`).
 
+### teachers-v6-ft: start from the frozen teachers-v6 T_benign
+
+`configs/teachers-v6-ft.yaml` re-trains the four teachers from the teachers-v6 `T_benign` checkpoint instead of
+COCO: `T_benign` = T_benign trained on (control: more steps, same data), `T_rain` / `T_fog` / `T_snow` = T_benign
+finetuned on that weather pool only. Same data, budget (14,000 steps), augmentation and evaluator as teachers-v6;
+`lr0 0.001`, `warmup_epochs 1`. Output `teachers-v6-ft/` (never overwrites `teachers-v6/`), handoff
+`handoff-teachers-v6-ft.yaml`, local output folder `out/<lock id>-v6-ft`.
+
+- `teachers.init_from: {repo_id, revision, path, sha256}` (Hub, `revision` = commit sha) or `{path, sha256}` (local):
+  downloaded with `HF_TOKEN`, refused unless its sha256 matches. Recorded as `init_checkpoint` in
+  `frozen_teachers.json` and `release.json` (also an input artifact), and per teacher as `init_from` / `init_sha256`;
+  `check_consistency` fails if the teachers start from different checkpoints. `teachers.arch` stays `yolo26l.pt`
+  (architecture and COCO provenance of the chain).
+- Fill the placeholders in `configs/input.local.yaml`:
+  ```yaml
+  set:
+    teachers.init_from.repo_id: "<HF_ORG>/weather-kd-teachers"
+    teachers.init_from.revision: "<teachers-v6 commit sha>"   # handoff-teachers-v6.yaml artifact.revision
+    teachers.init_from.sha256: "<T_benign sha256>"            # teachers-v6 frozen_teachers.json
+  ```
+```
+WKD_CONFIG=configs/teachers-v6-ft.yaml ./scripts/run_real.sh --input-lock configs/input.local.yaml --dry-run
+WKD_CONFIG=configs/teachers-v6-ft.yaml ./scripts/run_real.sh --input-lock configs/input.local.yaml --teacher all
+```
+
 ## 1. Purpose and scope
 
 Trains, evaluates and freezes exactly **four single-condition teachers**, `T_benign`, `T_rain`, `T_fog` and

@@ -264,3 +264,49 @@ def test_v6_config_requires_augmentation_and_known_budget_mode():
     bad["teachers"]["budget"] = {"mode": "equal_compute"}
     with pytest.raises(ConfigError, match="budget.mode"):
         validate_teacher_config(bad)
+
+
+# ------------------------------------------------------------------ teachers-v6-ft (init from a frozen teacher)
+def test_v6_ft_config_starts_every_teacher_from_a_pinned_checkpoint():
+    from wkd_teachers.pipeline import budget_plan
+
+    cfg = load_yaml(CONFIGS / "teachers-v6-ft.yaml")
+    validate_teacher_config(cfg)  # placeholders pass the shape check; pins are checked before training
+    t = cfg["teachers"]
+    assert t["init_from"]["path"] == "teachers-v6/checkpoints/T_benign.pt"
+    assert cfg["artifact"]["path_in_repo"] == "teachers-v6-ft" and cfg["artifact"]["version"] == "v6-ft"
+    assert t["train"]["lr0"] == 0.001 and t["arch"] == "yolo26l.pt"
+    plan = budget_plan(V6_SIZES, t)
+    assert {p["target_steps"] for p in plan.values()} == {14000}
+    assert plan["T_benign"]["epochs"] == 14 and plan["T_rain"]["epochs"] == 80
+    for p in plan.values():  # 1 warm-up epoch of the smallest teacher = 175 steps for every teacher
+        assert abs(p["overrides"]["warmup_epochs"] * p["batches_per_epoch"] - 175) < 1
+    v6 = {k: v for k, v in load_yaml(CONFIGS / "teachers-v6.yaml")["teachers"].items() if k not in ("train", "budget")}
+    assert {k: v for k, v in t.items() if k not in ("train", "budget", "init_from")} == v6  # same recipe otherwise
+    bad = copy.deepcopy(cfg)
+    bad["teachers"]["init_from"] = {"repo_id": "org/x"}
+    with pytest.raises(ConfigError, match="init_from"):
+        validate_teacher_config(bad)
+
+
+def test_init_checkpoint_sha_and_revision_are_pinned(tmp_path):
+    from wkd_teachers.pipeline import check_init_from, init_label, resolve_init_checkpoint
+
+    ck = tmp_path / "T_benign.pt"
+    ck.write_bytes(b"pretend teacher")
+    sha = sha256_file(ck)
+    assert resolve_init_checkpoint({"arch": "yolo26l.pt"}) is None
+    got = resolve_init_checkpoint({"init_from": {"path": str(ck), "sha256": sha}})
+    assert got["verified"] and got["local_path"] == str(ck) and got["sha256"] == sha
+    assert init_label(got, "yolo26l.pt") == str(ck) and init_label(None, "yolo26l.pt") == "yolo26l.pt"
+    with pytest.raises(ConfigError, match="sha256"):
+        resolve_init_checkpoint({"init_from": {"path": str(ck), "sha256": "0" * 64}})
+    with pytest.raises(ConfigError, match="not pinned"):
+        resolve_init_checkpoint({"init_from": {"path": str(ck), "sha256": "<T_benign-sha256>"}})
+    hub = {"repo_id": "org/weather-kd-teachers", "path": "teachers-v6/checkpoints/T_benign.pt", "sha256": sha}
+    with pytest.raises(ConfigError, match="commit sha"):
+        check_init_from({**hub, "revision": "main"})
+    rev = "a" * 40
+    dry = resolve_init_checkpoint({"init_from": {**hub, "revision": rev}}, download=False)
+    assert not dry["verified"] and dry["local_path"] is None and dry["repo_type"] == "model"
+    assert init_label(dry, "yolo26l.pt") == f"hf:org/weather-kd-teachers@{rev}/teachers-v6/checkpoints/T_benign.pt"
