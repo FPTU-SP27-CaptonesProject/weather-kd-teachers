@@ -1,7 +1,8 @@
 """Teacher stages (protocol v4): checks → balance report → train → freeze → evaluate → calibrate + cache → release.
 
-Exactly four YOLO26l teachers, each trained from the same pinned COCO-pretrained checkpoint with
-identical architecture, input size, class map, optimiser, budget and augmentation policy:
+Exactly four YOLO26l teachers, each trained from the same pinned checkpoint (the COCO-pretrained ``teachers.arch``,
+or a frozen teacher given by ``teachers.init_from``) with identical architecture, input size, class map, optimiser,
+budget and augmentation policy:
 
     T_benign <- teacher_benign_train  T_rain <- teacher_rain_train      T_fog <- teacher_fog_train      T_snow <- teacher_snow_train
 """
@@ -11,6 +12,7 @@ import collections
 import csv
 import logging
 import math
+import os
 import shutil
 from pathlib import Path
 
@@ -73,11 +75,70 @@ def validate_teacher_config(cfg: dict) -> None:
         raise ConfigError(f"cache.manifests must include {missing}")
     if cfg.get("predict", {}).get("protocol", INFERENCE_PROTOCOL) != INFERENCE_PROTOCOL:
         raise ConfigError(f"predict.protocol must be {INFERENCE_PROTOCOL}")
+    if t.get("init_from"):
+        check_init_from(t["init_from"], smoke=bool(cfg.get("smoke")), pinned=False)  # pins checked before training
     mode = (t.get("budget") or {}).get("mode", "equal_epochs")
     if mode not in BUDGET_MODES:
         raise ConfigError(f"teachers.budget.mode must be one of {BUDGET_MODES}, got {mode!r}")
     if cfg.get("data", {}).get("profile", "v4") != "v4" or "augmentation" in t:
         check_augmentation(t.get("augmentation"), smoke=bool(cfg.get("smoke")))
+
+
+def _is_sha256(x) -> bool:
+    x = str(x or "").strip().lower()
+    return len(x) == 64 and all(c in "0123456789abcdef" for c in x)
+
+
+def check_init_from(spec: dict, smoke: bool = False, pinned: bool = True) -> dict:
+    """teachers.init_from: a pinned teacher checkpoint every teacher starts from instead of ``teachers.arch``.
+
+    ``{repo_id, revision, path, sha256[, repo_type]}`` (Hugging Face, revision = commit sha) or ``{path, sha256}`` for a
+    local file.  The sha256 is mandatory: a checkpoint is never used unpinned.  ``pinned=False`` checks the shape only
+    (config files keep ``<placeholders>`` that the input lock fills in).
+    """
+    if not isinstance(spec, dict) or not spec.get("path") or "sha256" not in spec:
+        raise ConfigError(f"teachers.init_from needs at least path and sha256, got {spec!r}")
+    if not pinned:
+        return spec
+    if not _is_sha256(spec.get("sha256")):
+        raise ConfigError(f"teachers.init_from.sha256 is not pinned (got {spec.get('sha256')!r})")
+    if spec.get("repo_id") and not is_commit_sha(str(spec.get("revision") or "")) and not smoke:
+        raise ConfigError(f"teachers.init_from.revision must be a commit sha, got {spec.get('revision')!r}")
+    return spec
+
+
+def resolve_init_checkpoint(tcfg: dict, smoke: bool = False, download: bool = True) -> dict | None:
+    """Download (Hub) or locate (local) ``teachers.init_from`` and verify its sha256; None when not configured."""
+    spec = tcfg.get("init_from")
+    if not spec:
+        return None
+    spec = check_init_from(dict(spec), smoke)
+    ref = {k: spec[k] for k in ("repo_id", "revision", "repo_type", "path") if spec.get(k)}
+    if spec.get("repo_id"):
+        ref.setdefault("repo_type", "model")
+        if not download:
+            return {**ref, "sha256": spec["sha256"].lower(), "verified": False, "local_path": None}
+        from huggingface_hub import hf_hub_download
+
+        local = Path(hf_hub_download(spec["repo_id"], spec["path"], revision=str(spec["revision"]),
+                                     repo_type=ref["repo_type"], token=os.environ.get("HF_TOKEN") or None))
+    else:
+        local = Path(spec["path"])
+        if not local.exists():
+            raise FileNotFoundError(f"teachers.init_from checkpoint {local} not found")
+    sha = sha256_file(local)
+    if sha != spec["sha256"].strip().lower():
+        raise ConfigError(f"teachers.init_from {spec['path']} sha256 {sha} != pinned {spec['sha256']}")
+    return {**ref, "sha256": sha, "verified": True, "local_path": str(local)}
+
+
+def init_label(init_ckpt: dict | None, arch: str) -> str:
+    """Human-readable init source recorded per teacher: the arch, or hf:<repo>@<rev>/<path> / the local path."""
+    if not init_ckpt:
+        return arch
+    if init_ckpt.get("repo_id"):
+        return f"hf:{init_ckpt['repo_id']}@{init_ckpt['revision']}/{init_ckpt['path']}"
+    return str(init_ckpt["path"])
 
 
 def check_augmentation(aug: dict | None, smoke: bool = False) -> dict:
@@ -277,7 +338,9 @@ def export_and_train(ctx: TeacherContext) -> dict:
     args_common = training_args(ctx)
     frozen_path = ctx.artifact / "frozen_teachers.json"
     summary = read_json(frozen_path)["teachers"] if frozen_path.exists() else {}
-    init = weights["path"] or tcfg["arch"]
+    init_ckpt = resolve_init_checkpoint(tcfg, ctx.smoke, download=not ctx.cfg.get("dry_run"))
+    init = (init_ckpt or {}).get("local_path") or weights["path"] or tcfg["arch"]
+    init_public = {k: v for k, v in init_ckpt.items() if k != "local_path"} if init_ckpt else None
     only = select_teachers(tcfg.get("only"))
     sizes = {t: len(ctx.manifest(f"{TEACHER_MANIFESTS[t]}_train")) for t in ctx.teacher_names}
     plan = budget_plan(sizes, tcfg)
@@ -291,7 +354,7 @@ def export_and_train(ctx: TeacherContext) -> dict:
         va = exp.export_manifest(f"{man}_val", limit=ctx.limit)
         data_yaml = exp.dataset_yaml(teacher, tr, va)
         if ctx.cfg.get("dry_run"):
-            LOG.info("[dry-run] would train %s from %s on %s", teacher, init, data_yaml)
+            LOG.info("[dry-run] would train %s from %s on %s", teacher, init_label(init_ckpt, init), data_yaml)
             continue
         if ctx.ckpt(teacher).exists() and teacher in summary and not ctx.cfg.get("retrain", False):
             LOG.info("%s already frozen at %s (set retrain: true to redo)", teacher, ctx.ckpt(teacher))
@@ -317,9 +380,9 @@ def export_and_train(ctx: TeacherContext) -> dict:
         summary[teacher] = {
             "checkpoint": f"checkpoints/{teacher}.pt",
             "sha256": sha256_file(ctx.ckpt(teacher)),
-            "init_from": tcfg["arch"],
-            "init_sha256": weights["sha256"],
-            "init_sha256_verified": weights["verified"],
+            "init_from": init_label(init_ckpt, tcfg["arch"]),
+            "init_sha256": init_ckpt["sha256"] if init_ckpt else weights["sha256"],
+            "init_sha256_verified": init_ckpt["verified"] if init_ckpt else weights["verified"],
             "train_manifest": f"{man}_train",
             "val_manifest": f"{man}_val",
             "train_manifest_sha256": ctx.release.manifest_sha256(f"{man}_train"),
@@ -331,7 +394,7 @@ def export_and_train(ctx: TeacherContext) -> dict:
             "budget": {k: v for k, v in plan[teacher].items() if k != "overrides"},
             "train_args": {k: v for k, v in args.items() if k not in {"project", "data"}},
         }
-        freeze(ctx, summary, weights, installed)  # write after every teacher (resumable)
+        freeze(ctx, summary, weights, installed, init_public)  # write after every teacher (resumable)
     return summary
 
 
@@ -396,8 +459,11 @@ def check_consistency(ctx: TeacherContext) -> dict:
             problems.append(f"{t} class names != release class map")
         if s["imgsz"] != ctx.input_size:
             problems.append(f"{t} trained at {s['imgsz']} != {ctx.input_size}")
+    frozen = read_json(ctx.artifact / "frozen_teachers.json")["teachers"]
+    inits = {t: (frozen[t].get("init_from"), frozen[t].get("init_sha256")) for t in ctx.teacher_names}
+    if len(set(inits.values())) > 1:
+        problems.append(f"teachers start from different checkpoints ({inits})")
     if mode == "equal_steps":
-        frozen = read_json(ctx.artifact / "frozen_teachers.json")["teachers"]
         budgets = {t: frozen[t].get("budget") or {} for t in ctx.teacher_names}
         steps = {t: b.get("steps") for t, b in budgets.items()}
         if any(v is None for v in steps.values()):
@@ -410,7 +476,8 @@ def check_consistency(ctx: TeacherContext) -> dict:
             "recipe": ref["recipe"]}
 
 
-def freeze(ctx: TeacherContext, summary: dict, weights: dict | None = None, ultralytics: str | None = None) -> None:
+def freeze(ctx: TeacherContext, summary: dict, weights: dict | None = None, ultralytics: str | None = None,
+           init_checkpoint: dict | None = None) -> None:
     prev = read_json(ctx.artifact / "frozen_teachers.json") if (ctx.artifact / "frozen_teachers.json").exists() else {}
     write_json(ctx.artifact / "frozen_teachers.json", {
         "protocol": ctx.protocol,
@@ -420,6 +487,7 @@ def freeze(ctx: TeacherContext, summary: dict, weights: dict | None = None, ultr
         "preprocessing": ctx.release.preprocessing,
         "arch": ctx.cfg["teachers"]["arch"],
         "pretrained_weights": weights or prev.get("pretrained_weights"),
+        "init_checkpoint": init_checkpoint or prev.get("init_checkpoint"),  # teachers.init_from (null = arch)
         "ultralytics_version": ultralytics or prev.get("ultralytics_version"),
         "inference_protocol": INFERENCE_PROTOCOL,
         "data": ctx.release.as_input_artifact(),
@@ -544,6 +612,10 @@ def write_teachers_release(ctx: TeacherContext) -> dict:
     if pw.get("sha256"):
         inputs.append({**input_artifact(f"ultralytics:{ctx.cfg['teachers']['arch']}", pw["sha256"], "model"),
                        "pinned": bool(pw.get("verified"))})
+    ic = frozen.get("init_checkpoint") or {}
+    if ic.get("repo_id"):
+        inputs.append({**input_artifact(ic["repo_id"], ic["revision"], ic.get("repo_type", "model"), ic["path"]),
+                       "sha256": ic["sha256"]})
     rel = build_release(
         "teachers", ctx.cfg["artifact"]["version"], inputs,
         config_sha256(ctx.cfg), int(ctx.cfg["seed"]), source_dir=Path(__file__).parent,
@@ -553,6 +625,7 @@ def write_teachers_release(ctx: TeacherContext) -> dict:
             "family": DETECTOR_FAMILY,
             "teacher_arch": ctx.cfg["teachers"]["arch"],
             "pretrained_weights": pw,
+            "init_checkpoint": frozen.get("init_checkpoint"),
             "ultralytics_version": frozen.get("ultralytics_version"),
             "inference_protocol": INFERENCE_PROTOCOL,
             "cache_format": CACHE_FORMAT_VERSION,
