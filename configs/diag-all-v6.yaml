@@ -1,0 +1,8 @@
+# Diagnostic T_all on data-v6.1 (hub card E-005), outside protocol v4: overlay on configs/teachers-v6-ft.yaml
+# (same init = teachers-v6 T_benign, recipe, lr0 0.001, augmentation, evaluator).  Used only by
+# scripts/train_diag_all.py / upload_diag_all.py / run_diag_all.sh; the protocol pipeline never reads `diag_all`.
+diag_all:
+  steps: 14000            # optimiser-step budget, = teachers-v6 / teachers-v6-ft
+  warmup_steps: 1000      # fixed warm-up in optimiser steps for both modes (= teachers-v6-ft T_benign-cont)
+  bal_epochs: 3           # bal: 3 epochs x 4 x per_set images; per_set = ceil(14000 * 16 / (4 * 3)) = 18,667
+  path_in_repo: diag-v6-all   # output.repo_id/diag-v6-all/, never teachers-v6*/
